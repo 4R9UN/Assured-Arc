@@ -50,7 +50,7 @@ Confirm `chat.customAgentInSubagent.enabled` is true and `chat.subagents.allowIn
 
 ## Hook is not loaded
 
-Open **Chat: Configure Hooks** and the GitHub Copilot Chat Hooks output channel. Confirm the rendered hook file is present under `<profile-root>/copilot/hooks/agent-harness.json` and its discovery entry exists in `chat.hookFilesLocations`.
+For legacy **Local** sessions, check the rendered hook under `<profile-root>/copilot/hooks/agent-harness.json` and its entry in `chat.hookFilesLocations`. That setting does not configure discovery for the **Copilot** session target. In Copilot, inspect the Hooks view in Agent Customizations, confirm the hooks loaded by the session, and check for duplicate commands. See [VS Code hook migration](https://code.visualstudio.com/docs/agent-customization/migrate-customizations#migrate-hooks).
 
 Hooks are a preview capability and can be disabled by organization policy. When a hook command fails, run the installed PowerShell or Python script manually with a small JSON event over standard input. The command must return only valid JSON on standard output.
 
@@ -66,7 +66,9 @@ The `PreToolUse` hook evaluates human-gated paths first (`_human_gate_decision` 
 
 ## Stop hook blocks completion after editing files
 
-When an agent edits or creates a file (`Edit`, `Write`, `NotebookEdit`, `apply_patch`, etc.), `PostToolUse` marks the session `pendingVerification = true`. On `Stop`, the hook runs `scripts/scoreboard.py` against `config/scoreboard.json` with a one-time 32-hex `ASSURED_ARC_SCOREBOARD_NONCE`. Completion remains blocked (`continue: false` in VS Code / `decision: block` in Claude Code) until every approved check exits `0` and writes a matching `verification-receipt`. Model-written receipt files cannot clear this gate. Inspect the approved check scripts under `config/checks/` and fix any failing verification step.
+For the [Copilot patch verification pilot](HARNESS.md#copilot-patch-verification-pilot), `agentStop` uses top-level `decision: block` and `reason` to request at most one continuation. If the receipt is still missing, failed, or stale, the run is unresolved; fix the reported check failure and ask the verifier to run it again. Required CI checks still control merge.
+
+Legacy Local and Claude sessions run the configured scoreboard in `Stop`. Local returns `hookSpecificOutput` containing `hookEventName: Stop`, `decision: block`, and `reason`; Claude uses top-level `decision` and `reason`. A block requests a continuation, not a terminal rejection.
 
 ## Rollback
 

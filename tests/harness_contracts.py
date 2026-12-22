@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,7 @@ def block_list(block: str, name: str) -> list[str]:
 import io
 from unittest.mock import patch
 import hooks.harness_event as harness_event_module
+from scripts import scoreboard as scoreboard_module
 
 
 def run_hook(
@@ -533,8 +535,8 @@ def validate_python_hook() -> None:
             traces,
         )
         blocked_stop = run_hook(script, event("Stop", "verify-gate", stop_hook_active=False), config, traces)
-        assert blocked_stop["continue"] is False
-        assert "scoreboard" in blocked_stop["stopReason"]
+        assert blocked_stop["hookSpecificOutput"]["decision"] == "block"
+        assert "scoreboard" in blocked_stop["hookSpecificOutput"]["reason"]
         assert (traces / "state").exists()
         run_hook(
             script,
@@ -548,7 +550,7 @@ def validate_python_hook() -> None:
             traces,
         )
         forged_stop = run_hook(script, event("Stop", "verify-gate", stop_hook_active=False), config, traces)
-        assert forged_stop["continue"] is False
+        assert forged_stop["hookSpecificOutput"]["decision"] == "block"
 
         scoreboard = temp / "scoreboard"
         (scoreboard / "checks").mkdir(parents=True)
@@ -777,9 +779,125 @@ def validate_python_hook() -> None:
         assert writer_after_session_end["permissionDecision"] == "allow"
 
 
+def validate_patch_gate() -> None:
+    with tempfile.TemporaryDirectory(prefix="assured-arc-patch-") as directory:
+        temp = Path(directory)
+        workspace = temp / "workspace"
+        workspace.mkdir()
+        traces = temp / "traces"
+        checks = temp / "scoreboard"
+        checks.mkdir()
+        config = checks / "scoreboard.json"
+        runner = checks / "check.py"
+        tracked = workspace / "tracked.txt"
+        untracked = workspace / "new.txt"
+        tracked.write_text("good\n", encoding="utf-8")
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(workspace), *args], check=True, capture_output=True)
+
+        git("init")
+        git("add", "tracked.txt")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
+        config.write_text(
+            json.dumps({"scope": "project", "checks": [{"id": "project", "argv": ["python", "check.py"]}]}),
+            encoding="utf-8",
+        )
+        runner.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "if Path('tracked.txt').read_text().strip() == 'bad':\n"
+            "    sys.exit('broken handoff')\n",
+            encoding="utf-8",
+        )
+        hook_env = {
+            "ASSURED_ARC_PATCH_GATE": "1",
+            "ASSURED_ARC_SCOREBOARD": str(config),
+            "ASSURED_ARC_SCOREBOARD_SCRIPT": str(ROOT / "scripts" / "scoreboard.py"),
+            "ASSURED_ARC_SCOREBOARD_ROOT": str(checks),
+        }
+
+        def hook(name: str, **fields: Any) -> dict[str, Any]:
+            return run_hook(
+                ROOT / "hooks" / "harness_event.py",
+                {"sessionId": "patch-pilot", "cwd": str(workspace), **fields},
+                ROOT / "config" / "agent-harness.json", traces,
+                host="copilot-cli", bound_event=name, extra_env=hook_env,
+            )
+
+        def verify() -> dict[str, Any]:
+            return scoreboard_module.verify_patch(config, workspace, checks, traces)
+
+        hook("userPromptSubmitted")
+        assert hook("agentStop") == {}
+        tracked.write_text("bad\n", encoding="utf-8")
+        hook("postToolUse", toolName="apply_patch")
+        assert hook("subagentStop") == {}
+        if shutil.which("pwsh"):
+            result = subprocess.run(
+                ["pwsh", "-NoProfile", "-File", str(ROOT / "hooks" / "harness-event.ps1")],
+                input=json.dumps({"sessionId": "patch-pilot", "cwd": str(workspace)}),
+                text=True, capture_output=True, check=True, timeout=5,
+                env={
+                    **os.environ, **hook_env,
+                    "ASSURED_ARC_HARNESS_HOST": "copilot-cli",
+                    "ASSURED_ARC_HARNESS_EVENT": "agentStop",
+                    "ASSURED_ARC_HARNESS_CONFIG": str(ROOT / "config" / "agent-harness.json"),
+                    "ASSURED_ARC_HARNESS_TOOL_POLICY": str(ROOT / "config" / "tool-policy.json"),
+                    "ASSURED_ARC_HARNESS_TRACE_DIR": str(traces),
+                },
+            )
+            blocked = json.loads(result.stdout)
+        else:
+            blocked = hook("agentStop")
+        assert blocked["decision"] == "block"
+        assert not (traces / "patch-receipts").exists(), "Stop must not run any project check"
+        failed = verify()
+        assert failed["status"] == "fail"
+        assert failed["checks"][0]["exitCode"] != 0
+        assert "broken handoff" in failed["checks"][0]["diagnostic"]
+        assert hook("agentStop") == {}, "The hook must remember it already requested a continuation"
+        assert any(
+            json.loads(path.read_text(encoding="utf-8"))["completionStatus"] == "unresolved"
+            for path in (traces / "receipts").glob("*.json")
+        )
+
+        hook("userPromptSubmitted")
+        tracked.write_text("fixed\n", encoding="utf-8")
+        git("add", "tracked.txt")
+        hook("postToolUse", toolName="apply_patch")
+        assert verify()["status"] == "pass"
+        assert hook("agentStop") == {}
+        untracked.write_text("unreviewed\n", encoding="utf-8")
+        assert hook("agentStop")["decision"] == "block"
+        assert verify()["status"] == "pass"
+        hook("postToolUse", toolName="apply_patch")
+        root, current = scoreboard_module.patch_snapshot(workspace)
+        assert not scoreboard_module.current_patch_receipt(root, current, config, checks, traces, 2**63)
+        assert verify()["status"] == "pass"
+        runner.write_text("from pathlib import Path\nPath('new.txt').write_text('changed during checks')\n", encoding="utf-8")
+        assert not scoreboard_module.current_patch_receipt(root, current, config, checks, traces, 0)
+        assert verify()["status"] == "stale"
+        try:
+            scoreboard_module.verify_patch(ROOT / "config" / "scoreboard.json", workspace, ROOT / "config", traces)
+        except ValueError as exc:
+            assert "project scoreboard" in str(exc)
+        else:
+            raise AssertionError("Package hygiene must not pass as project verification")
+        config.write_text(
+            json.dumps({"scope": "project", "checks": [{"id": "project", "argv": ["python", "check.py"], "timeoutSeconds": 1}]}),
+            encoding="utf-8",
+        )
+        runner.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+        assert verify()["checks"][0]["status"] == "timeout"
+        hook("userPromptSubmitted")
+        tracked.write_text("missing receipt\n", encoding="utf-8")
+        assert hook("agentStop", stop_hook_active=True) == {}
+
+
 def main() -> int:
     validate_static_contracts()
     validate_python_hook()
+    validate_patch_gate()
     print("PASS native harness contracts")
     return 0
 

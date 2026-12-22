@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -18,8 +19,9 @@ from typing import Any, Iterator
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows uses the PowerShell hook
+except ImportError:
     fcntl = None
+    import msvcrt
 
 
 DEFAULT_CONFIG = Path.home() / ".copilot" / "agent-harness.json"
@@ -206,11 +208,12 @@ def _normalize_event(event: dict[str, Any], host: str, allowed_workers: set[str]
     normalized["tool_name"] = event.get("tool_name") or event.get("toolName")
     normalized["tool_input"] = event.get("tool_input") if "tool_input" in event else event.get("toolArgs", {})
     normalized["agent_type"] = _worker_name(
-        event.get("agent_type") or event.get("agentDisplayName") or event.get("agentName"),
+        event.get("agent_type") or event.get("agentType") or event.get("agentDisplayName") or event.get("agentName"),
         allowed_workers,
     )
     normalized["agent_id"] = (
         event.get("agent_id")
+        or event.get("agentId")
         or event.get("transcriptPath")
         or event.get("agentName")
         or event.get("agentDisplayName")
@@ -376,6 +379,12 @@ def _host_response(response: dict[str, Any], host: str, event_name: str) -> dict
             "reason": str(response.get("stopReason") or "Verify-after-write blocked completion."),
         }
     if host != "copilot-cli":
+        if host == "vscode" and event_name == "Stop" and response.get("continue") is False:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "Stop", "decision": "block", "reason": response["stopReason"]
+                }
+            }
         return response
 
     specific = response.get("hookSpecificOutput", {})
@@ -388,18 +397,23 @@ def _host_response(response: dict[str, Any], host: str, event_name: str) -> dict
         if event_name == "PreToolUse":
             native["permissionDecision"] = "deny"
             native["permissionDecisionReason"] = reason
+        elif event_name in {"Stop", "AgentStop"}:
+            native.update(decision="block", reason=reason)
         else:
             native["additionalContext"] = reason
     return native
 
 
 @contextlib.contextmanager
-def _locked_state(path: Path) -> Iterator[dict[str, int]]:
+def _locked_state(path: Path) -> Iterator[dict[str, Any]]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_suffix(".lock")
     with lock_path.open("a+", encoding="utf-8") as lock:
         if fcntl is not None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        else:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         state = _load_json(
             path,
             {"subagents_started": 0, "active_workers": {}, "tool_calls": 0, "writer_invocations": 0, "failure_counts": {}, "decision_counts": {}, "verification_pending": False},
@@ -419,9 +433,39 @@ def _locked_state(path: Path) -> Iterator[dict[str, int]]:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _patch_gate(event: dict[str, Any], state: dict[str, Any], config_path: Path, trace_dir: Path) -> str:
+    """Check the pilot receipt without running project commands."""
+    raw_cwd = event.get("cwd")
+    if not raw_cwd:
+        return "unknown"
+    spec = importlib.util.spec_from_file_location("assured_arc_scoreboard", _scoreboard_script())
+    if spec is None or spec.loader is None:
+        return "unknown"
+    try:
+        scoreboard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scoreboard)
+        root, patch = scoreboard.patch_snapshot(Path(raw_cwd))
+        if event["hook_event_name"] == "UserPromptSubmit":
+            state["patch_baseline"] = patch
+            return "baseline"
+        if not state.get("verification_pending") and patch == state.get("patch_baseline"):
+            return "unchanged"
+        config = _scoreboard_config(config_path)
+        if config and scoreboard.current_patch_receipt(
+            root, patch, config, Path(os.environ.get("ASSURED_ARC_SCOREBOARD_ROOT") or config.parent),
+            trace_dir, state.get("last_edit_ns", 0),
+        ):
+            return "verified"
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "unverified"
+
+
 def _cleanup(trace_dir: Path, retention_days: int) -> None:
     cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))
-    paths = list(trace_dir.glob("*.jsonl")) + list((trace_dir / "state").glob("*")) + list((trace_dir / "receipts").glob("*"))
+    paths = list(trace_dir.glob("*.jsonl"))
+    for folder in ("state", "receipts", "patch-receipts"):
+        paths.extend((trace_dir / folder).glob("*"))
     for path in paths:
         try:
             modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
@@ -518,6 +562,7 @@ def main() -> int:
 
     allowed_workers = set(delegation.get("allowedWorkers", []))
     event, event_name = _normalize_event(event, host, allowed_workers)
+    patch_gate = host == "copilot-cli" and os.environ.get("ASSURED_ARC_PATCH_GATE") == "1"
     if event_name in {"PreToolUse", "SubagentStart"} and not event.get("session_id"):
         raise ValueError("Enforcement event is missing a session ID.")
     session = _opaque(str(event.get("session_id") or "anonymous"))
@@ -526,6 +571,7 @@ def main() -> int:
     decision: str | None = None
     reason: str | None = None
     response: dict[str, Any] = {"continue": True}
+    completion_status = "completed" if event_name in {"Stop", "SessionEnd"} else "agent-stopped"
 
     with _locked_state(state_path) as state:
         if event_name == "SessionStart":
@@ -541,6 +587,10 @@ def main() -> int:
                     ),
                 }
             }
+        elif event_name == "UserPromptSubmit" and patch_gate:
+            state.pop("patch_baseline", None)
+            state["patch_stop_blocked"] = False
+            _patch_gate(event, state, config_path, trace_dir)
         elif event_name == "SubagentStart":
             maximum_parallel = int(delegation.get("maximumParallelWorkers", 3))
             maximum_invocations = int(delegation.get("maximumWorkerInvocationsPerSession", 7))
@@ -710,6 +760,21 @@ def main() -> int:
             tool_name = str(event.get("tool_name") or "")
             if _is_write(tool_name, tool_policy):
                 state["verification_pending"] = True
+                if patch_gate:
+                    state["last_edit_ns"] = time.time_ns()
+        elif event_name in {"Stop", "AgentStop"} and patch_gate:
+            status = _patch_gate(event, state, config_path, trace_dir)
+            if status == "verified":
+                state["verification_pending"] = False
+                completion_status = "verified"
+            elif status != "unchanged":
+                state["verification_pending"] = True
+                completion_status = "unresolved"
+                if not (state.get("patch_stop_blocked") or event.get("stop_hook_active")):
+                    state["patch_stop_blocked"] = True
+                    reason = "No passing scoreboard receipt for the current patch. Ask the verifier to run the approved checks, or report unresolved if blocked."
+                    response = {"continue": False, "stopReason": reason}
+                    decision = "deny"
         elif event_name == "Stop" and state.get("verification_pending"):
             raw_cwd = str(event.get("cwd") or "")
             if raw_cwd and _scoreboard_passed(session, trace_dir, raw_cwd, config_path):
@@ -755,6 +820,8 @@ def main() -> int:
             },
         )
 
+    if event_name == "SessionEnd" and patch_gate:
+        completion_status = "unresolved" if state.get("verification_pending") else "session-ended"
     if event_name in {"Stop", "SessionEnd", "AgentStop"} and response.get("continue") is not False:
         _write_receipt(
             trace_dir,
@@ -767,7 +834,7 @@ def main() -> int:
                 "workerCounts": {"started": int(state["subagents_started"]), "writers": int(state["writer_invocations"])},
                 "toolCount": int(state["tool_calls"]),
                 "policyDecisionCounts": dict(sorted(state["decision_counts"].items())),
-                "completionStatus": "completed" if event_name in {"Stop", "SessionEnd"} else "agent-stopped",
+                "completionStatus": completion_status,
             },
         )
 

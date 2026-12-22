@@ -179,8 +179,12 @@ function Get-WorkerCapabilityDecision {
 
 function ConvertTo-HostResponse {
     param($Response, [string]$HostName, [string]$EventName)
-    if ($HostName -eq 'claude' -and $Response.Contains('continue') -and $Response.continue -eq $false -and $EventName -eq 'Stop') {
-        return [ordered]@{ decision = 'block'; reason = $(if ($Response.Contains('stopReason') -and $Response.stopReason) { [string]$Response.stopReason } else { 'Verify-after-write blocked completion.' }) }
+    if ($HostName -in @('vscode', 'claude') -and $Response.Contains('continue') -and $Response.continue -eq $false -and $EventName -eq 'Stop') {
+        $reason = if ($Response.Contains('stopReason') -and $Response.stopReason) { [string]$Response.stopReason } else { 'Verify-after-write blocked completion.' }
+        if ($HostName -eq 'vscode') {
+            return [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'Stop'; decision = 'block'; reason = $reason } }
+        }
+        return [ordered]@{ decision = 'block'; reason = $reason }
     }
     if ($HostName -ne 'copilot-cli') { return $Response }
     $native = [ordered]@{}
@@ -202,6 +206,14 @@ function ConvertTo-HostResponse {
 
 $script:DirectInputMode = $PSBoundParameters.ContainsKey('InputJson')
 $raw = if ($script:DirectInputMode) { $InputJson } else { [Console]::In.ReadToEnd() }
+if ($env:ASSURED_ARC_HARNESS_HOST -eq 'copilot-cli' -and $env:ASSURED_ARC_PATCH_GATE -eq '1') {
+    $raw | & python -B (Join-Path $PSScriptRoot 'harness_event.py')
+    if ($script:DirectInputMode) {
+        if ($LASTEXITCODE -ne 0) { throw 'Assured Arc Copilot hook failed.' }
+        return
+    }
+    exit $LASTEXITCODE
+}
 try { $event = if ([string]::IsNullOrWhiteSpace($raw)) { [pscustomobject]@{} } else { $raw | ConvertFrom-Json } }
 catch { [Console]::Error.WriteLine('Agent harness hook failed: invalid JSON input'); exit 2 }
 $hostName = if ($env:ASSURED_ARC_HARNESS_HOST) { $env:ASSURED_ARC_HARNESS_HOST.ToLowerInvariant() } else { 'vscode' }
