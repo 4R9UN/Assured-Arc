@@ -148,7 +148,7 @@ function ConvertTo-Hashtable {
         return $table
     }
     if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {
-        return @($Value | ForEach-Object { ConvertTo-Hashtable $_ })
+        return ,@($Value | ForEach-Object { ConvertTo-Hashtable $_ })
     }
     return $Value
 }
