@@ -81,7 +81,23 @@ The loop stops when any condition is true:
 
 `config/agent-contract.json` is the shared policy. The installer renders `.claude/agents` from that contract and does not copy Copilot agent files into Claude. On-task work may restate acceptance criteria, pick existing roles, select at most three reviewed skills, and narrow write scope. It may not create agents, skills, hooks, MCP servers, or permission changes.
 
-Verify-after-write is a hook, not a prompt. A write tool marks the session pending. `Stop` stays blocked until `scripts/scoreboard.py` runs the approved checks in `config/scoreboard.json` and writes a passing `verification-receipt`. A filename or model-written receipt does not clear the gate. Claude `Stop` returns `decision: block` with `reason`. Dynamic workflows stay opt-in through `ASSURED_ARC_DYNAMIC_WORKFLOWS=1`. Harness, skill, hook, MCP, and permission edits stay denied unless a human sets `ASSURED_ARC_HUMAN_GATE=open`.
+In the legacy Local and Claude adapters, a recognized write marks verification pending and `Stop` runs the approved scoreboard. The opt-in Copilot pilot instead separates check execution from the stop hook; see below. Dynamic workflows stay opt-in through `ASSURED_ARC_DYNAMIC_WORKFLOWS=1`. Harness, skill, hook, MCP, and permission edits stay denied unless a human sets `ASSURED_ARC_HUMAN_GATE=open`.
+
+### Copilot patch verification pilot
+
+Install the `CopilotCli` profile with the existing isolated installer paths, including a separate `-CopilotCliRoot` (see [Installation](INSTALLATION.md)). Use that path as `COPILOT_HOME` for the process running the pilot, select **Copilot** as the VS Code session target, and confirm discovery before relying on it. Inventory user, workspace, plugin, and policy hooks; the editor profile alone does not isolate them. Do not overwrite another hook. Select the checkout-derived **Assured Arc Orchestrator**; Copilot does not consume the legacy `.prompt.md` files.
+
+In the disposable Copilot hook configuration, set `ASSURED_ARC_PATCH_GATE` to `1` for every Assured Arc event. Point `ASSURED_ARC_SCOREBOARD` and `ASSURED_ARC_SCOREBOARD_ROOT` at a reviewed configuration and check directory outside the target repository and the writer's scope. Use the same `ASSURED_ARC_HARNESS_TRACE_DIR` for the verifier and the hooks. The project configuration must declare `"scope": "project"` alongside its `checks` array. The package hygiene scoreboard is not accepted. The approved Python wrappers should call the target project's existing verification entry point, not interpret commands from proposals or design records.
+
+The verifier, not the writer or Stop hook, runs:
+
+```powershell
+python -B "$scoreboard" --patch --config "$checkConfig" --allow-root "$checkRoot" --cwd "$repo" --trace-dir "$traceRoot"
+```
+
+Set `$scoreboard` to the installed `scoreboard.py` path and the other variables to the corresponding approved configuration, check root, Git checkout, and trace directory. The command returns bounded local diagnostics for failed checks; pass only relevant, non-sensitive excerpts to the coder. A passing receipt matches the Git root, HEAD, index, tracked and non-ignored untracked contents, and approved check set. A changed snapshot or a later write invalidates it. The snapshot is time limited; unsupported worktrees, including submodules, are not verified. Ignored build products and external dependencies are not inputs to this patch identity.
+
+The parent `agentStop` checks evidence without running project checks, requests at most one continuation per user prompt, and records an unresolved stop if no passing receipt is available after that. `subagentStop` does not request the same continuation. A local receipt is not an authorization boundary against another process with the same permissions. Keep required CI checks on the merge revision and treat an undiscovered or timed-out hook as unverified.
 
 ## Hooks and privacy
 

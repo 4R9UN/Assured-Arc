@@ -467,6 +467,7 @@ exit /b 0
     Test-Condition -Condition (($installedCliMcpIds -join '|') -eq ((@($expectedMcpIds + 'unrelated') | Sort-Object) -join '|')) -Message 'PowerShell configures exactly the reviewed MCP servers for Copilot CLI'
     Test-Condition -Condition ($installedCliMcp.mcpServers.unrelated.url -eq 'https://example.invalid/mcp') -Message 'PowerShell preserves unrelated Copilot CLI MCP servers'
     Test-Condition -Condition (Test-Path -LiteralPath $installedCliMcp.mcpServers.arxiv.command) -Message 'PowerShell Copilot CLI MCP uses the managed arXiv runtime'
+    Test-Condition -Condition ($installedCliMcp.mcpServers.context7.tools -is [array] -and $installedCliMcp.mcpServers.'sequential-thinking'.tools -is [array] -and $installedCliMcp.mcpServers.arxiv.args -is [array] -and $installedCliMcp.mcpServers.arxiv.args.Count -eq 0) -Message 'PowerShell Copilot CLI MCP preserves singleton and empty JSON arrays'
     Test-Condition -Condition ((@($cliState.copilotCli.mcp.serverIds | Sort-Object) -join '|') -eq ($expectedMcpIds -join '|')) -Message 'PowerShell state records Copilot CLI MCP ownership'
     & (Join-Path $repoRoot 'install.ps1') -InstallCopilotCli -SkipMcp -SkipExtensions -SkipVault -ProfileRoot $mcpProfile -VsCodeUserDirectory $mcpVsCode -CopilotRoot $mcpCopilot -CopilotCliRoot $cliMcpHome -CopilotCliCommand (Join-Path $fakeBin 'copilot.cmd') | Out-Null
     $cliSettings = Get-Content -LiteralPath (Join-Path $cliMcpHome 'settings.json') -Raw | ConvertFrom-Json
